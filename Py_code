@@ -1,0 +1,113 @@
+"""
+Created on Mon Sep  1 12:20:31 2025
+
+@author: yichen
+"""
+# I have translate R code about downloading filling to python, because it more efficient
+# The main difference between R version and this one is form type
+# In this code it has contain all the form type for all CIK in my list
+# The code take some time run, and there are two test CIK, just in case!
+
+import os
+import requests
+import pandas as pd
+from tqdm import tqdm
+import time
+
+# -------- Settings --------
+user_agent = "yichenliu.research@gmail.com"
+headers = {"User-Agent": user_agent}
+
+base_output_dir = "sec_filings"
+os.makedirs(base_output_dir, exist_ok=True)
+
+year_range = range(1998, 2025)
+quarters = [1, 2, 3, 4]
+
+# CIK list test
+#unique_ciks = ["1813756", "1101970", "1846750"]  
+blank_check = pd.read_excel("List_for_blank_check _202406.xlsx")
+
+# Drop unnecessary columns
+blank_check = blank_check.drop(columns=[
+    'State/Country', 'Website:',
+    'https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&SIC=6770&owner=include&match=starts-with&start=0&count=40&hidefilings=0'
+])
+
+# Create the list of unique CIKs from the blank_check DataFrame
+unique_ciks = blank_check['CIK'].astype(str).unique().tolist()
+
+def download_master_index(year, quarter):
+    """Download and parse SEC master.idx file for given year/quarter."""
+    url = f"https://www.sec.gov/Archives/edgar/full-index/{year}/QTR{quarter}/master.idx"
+    try:
+        resp = requests.get(url, headers=headers, timeout=30)
+        resp.raise_for_status()
+    except Exception as e:
+        print(f"Failed {url}: {e}")
+        return None
+
+    lines = resp.text.splitlines()
+    try:
+        start_idx = next(i for i, l in enumerate(lines) if l.startswith("CIK|Company Name|Form Type|Date Filed|Filename"))
+    except StopIteration:
+        return None
+
+    data = [l.split("|") for l in lines[start_idx+1:]]
+    df = pd.DataFrame(data, columns=["CIK", "Company", "FormType", "DateFiled", "Filename"])
+    return df
+
+
+def download_filing(cik, form_type, accession, filename):
+    """Download and save a filing into folder structure FormType/CIK/."""
+    url = f"https://www.sec.gov/Archives/{row['Filename']}"
+
+    # Folder structure: form_type / cik / file
+    form_dir = os.path.join(base_output_dir, form_type.replace("/", "-"))
+    cik_dir = os.path.join(form_dir, cik)
+    os.makedirs(cik_dir, exist_ok=True)
+
+    local_file = os.path.join(cik_dir, accession + ".txt")
+    if os.path.exists(local_file):
+        return
+
+    try:
+        resp = requests.get(url, headers=headers, timeout=30)
+        resp.raise_for_status()
+        with open(local_file, "w", encoding="utf-8", errors="ignore") as f:
+            f.write(resp.text)
+        time.sleep(0.2)
+    except Exception as e:
+        print(f"⚠️ Failed {url}: {e}")
+
+
+all_filings = []
+
+for cik in tqdm(unique_ciks, desc="Processing CIKs"):
+    cik_filings = []
+
+    for year in year_range:
+        for q in quarters:
+            df = download_master_index(year, q)
+            if df is None:
+                continue
+
+            # Filter for current cik
+            df = df[df["CIK"].str.lstrip("0") == cik]
+            if df.empty:
+                continue
+
+            for _, row in df.iterrows():
+                cik_norm = row["CIK"].lstrip("0")
+                form_type = row["FormType"]
+                accession = row["Filename"].split("/")[-1].replace(".txt", "")
+
+                download_filing(cik_norm, form_type, accession, row["Filename"])
+                cik_filings.append(row)
+
+    if cik_filings:
+        all_filings.extend(cik_filings)
+
+
+filings_df = pd.DataFrame(all_filings)
+filings_df.to_csv("all_filings_metadata.csv", index=False)
